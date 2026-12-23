@@ -133,6 +133,16 @@ const { installFetchShim } = require_(new URL('../ios/node/fetch-shim.cjs', impo
 installFetchShim({ force: true });
 ok('fetch 垫片已强制安装（真实运行时由 entry.cjs 按 WebAssembly 特性检测启用）');
 
+let crossOriginBase = '';
+let crossOriginReached = false;
+const crossOriginServer = createServer((_req, res) => {
+  crossOriginReached = true;
+  res.writeHead(200);
+  res.end('should not be reached');
+});
+await new Promise<void>((r) => crossOriginServer.listen(0, '127.0.0.1', r));
+crossOriginBase = `http://127.0.0.1:${(crossOriginServer.address() as AddressInfo).port}`;
+
 const testServer = createServer((req, res) => {
   if (req.url === '/json') {
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -151,8 +161,21 @@ const testServer = createServer((req, res) => {
       res.write('data: {"n":2}\n\n');
       res.end();
     }, 30);
+  } else if (req.url === '/sse-abort') {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: first\n\n');
+    setTimeout(() => {
+      try {
+        res.write('data: second\n\n');
+      } catch {
+        /* 已被客户端中止 */
+      }
+    }, 200);
   } else if (req.url === '/redirect') {
     res.writeHead(302, { location: '/json' });
+    res.end();
+  } else if (req.url === '/redirect-cross-307') {
+    res.writeHead(307, { location: `${crossOriginBase}/target` });
     res.end();
   } else if (req.url === '/multipart') {
     let body = Buffer.alloc(0);
@@ -209,9 +232,29 @@ for (;;) {
 assert.equal((sseText.match(/data:/g) ?? []).length, 2);
 ok('垫片 fetch：响应 body 为可读流（SSE 流式）');
 
+const sseAbort = new AbortController();
+const abortRes = await fetch(`${shimBase}/sse-abort`, { signal: sseAbort.signal });
+const abortReader = abortRes.body!.getReader();
+const firstSseChunk = await abortReader.read();
+assert.equal(firstSseChunk.done, false);
+sseAbort.abort();
+await assert.rejects(abortReader.read(), (e: Error) => e.name === 'AbortError');
+ok('垫片 fetch：读取首段后 abort，中止后续正文读取');
+
 const redirectRes = await fetch(`${shimBase}/redirect`);
 assert.equal((await redirectRes.json()).a, 1);
 ok('垫片 fetch：302 重定向跟随');
+
+await assert.rejects(fetch(`${shimBase}/redirect-cross-307`, {
+  method: 'POST',
+  headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+  body: '{"question":"private"}',
+}), (e: TypeError) => {
+  assert.match((e.cause as Error).message, /跨源重定向/);
+  return true;
+});
+assert.equal(crossOriginReached, false);
+ok('垫片 fetch：拒绝跨源 307 重定向');
 
 const form = new FormData();
 form.set('model', 'img-1');
@@ -235,6 +278,7 @@ await assert.rejects(fetch('http://127.0.0.1:1/x'), (e: TypeError) => {
 ok('垫片 fetch：连接失败保留底层错误码（供 describeNetworkError 显示）');
 
 testServer.close();
+crossOriginServer.close();
 
 rmSync(tmp, { recursive: true, force: true });
 

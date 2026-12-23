@@ -14,7 +14,7 @@
 
 const http = require('node:http');
 const https = require('node:https');
-const { Readable } = require('node:stream');
+const { Readable, addAbortSignal } = require('node:stream');
 
 function abortReason(signal) {
   const reason = signal && signal.reason;
@@ -175,7 +175,11 @@ function createFetchShim() {
       const location = res.headers.location;
       if ([301, 302, 303, 307, 308].includes(res.statusCode || 0) && location && hop < 5) {
         res.resume();
-        url = new URL(location, url).toString();
+        const nextUrl = new URL(location, url);
+        if (nextUrl.origin !== new URL(url).origin) {
+          throw new TypeError('fetch failed', { cause: new Error('不允许跨源重定向') });
+        }
+        url = nextUrl.toString();
         if (method === 'POST' && res.statusCode !== 307 && res.statusCode !== 308) {
           method = 'GET';
           body = null;
@@ -184,6 +188,7 @@ function createFetchShim() {
         }
         continue;
       }
+      if (signal) addAbortSignal(signal, res);
       return toResponse(res, url);
     }
   };
